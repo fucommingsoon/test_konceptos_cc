@@ -1,0 +1,1505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Fireboy & Watergirl - Forest Temple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: #111; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; font-family: 'Segoe UI', Arial, sans-serif; }
+canvas { border: 2px solid #333; }
+#ui-overlay {
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+  pointer-events: none; text-align: center; color: #fff;
+}
+#ui-overlay.active { pointer-events: auto; }
+#ui-overlay h1 { font-size: 48px; text-shadow: 0 0 20px rgba(255,150,0,0.8), 0 0 20px rgba(0,150,255,0.8); }
+#ui-overlay p { font-size: 18px; margin: 10px 0; }
+#ui-overlay .key { color: #ffa; font-weight: bold; }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="600"></canvas>
+<div id="ui-overlay"></div>
+<script>
+// ============================================================
+// FIREBOY & WATERGIRL - Complete Game
+// ============================================================
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('ui-overlay');
+
+const TILE = 40;
+const COLS = 20;
+const ROWS = 15;
+const W = 800;
+const H = 600;
+
+// Tile types
+const T = {
+  EMPTY: 0, WALL: 1, LAVA: 2, WATER: 3, POISON: 4,
+  RED_GEM: 5, BLUE_GEM: 6, RED_DOOR: 7, BLUE_DOOR: 8,
+  BUTTON_RED: 9, BUTTON_BLUE: 10, BUTTON_GREEN: 11,
+  BARRIER_RED: 12, BARRIER_BLUE: 13, BARRIER_GREEN: 14,
+};
+
+// Physics
+const GRAVITY = 0.5;
+const JUMP_SPEED = -12;
+const MOVE_SPEED = 4;
+const PLAYER_W = 28;
+const PLAYER_H = 36;
+const GEM_SIZE = 16;
+const BOX_SIZE = 36;
+
+// ============================================================
+// M7: Input State
+// ============================================================
+const keys = {};
+window.addEventListener('keydown', e => { keys[e.code] = true; e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.code] = false; e.preventDefault(); });
+
+// ============================================================
+// Game State
+// ============================================================
+let level = 1;
+let grid = [];           // M5: tile map
+let movingPlatforms = []; // M5: dynamic
+let boxes = [];           // M5: dynamic
+let gems = [];            // M6b
+let buttons = [];         // M5: interactive
+let barriers = [];        // M5: barriers
+let fireboy, watergirl;   // M1, M2, M6a
+let totalRedGems = 0, totalBlueGems = 0;
+let collectedRed = 0, collectedBlue = 0; // M6b
+let levelComplete = false; // M6c
+let perfectWin = false;
+let deathTimer = 0;
+let winTimer = 0;
+let gameState = 'title'; // title, playing, dead, win
+let frameCount = 0;
+let particles = [];
+
+// ============================================================
+// Player Factory
+// ============================================================
+function createPlayer(x, y, type) {
+  return {
+    x, y, vx: 0, vy: 0,
+    w: PLAYER_W, h: PLAYER_H,
+    type, // 'fire' or 'water'
+    onGround: false,
+    atDoor: false,
+    alive: true,
+    facing: 1,
+    walkFrame: 0,
+  };
+}
+
+// ============================================================
+// M5: Level Generation
+// ============================================================
+function rng(min, max) { return Math.floor(Math.random() * (max - min + 1)) + min; }
+function chance(p) { return Math.random() < p; }
+
+function generateLevel(lvl) {
+  let attempts = 0;
+  while (attempts < 200) {
+    attempts++;
+    const result = tryGenerateLevel(lvl);
+    if (result) return result;
+  }
+  // Fallback: simple level
+  return generateFallbackLevel();
+}
+
+function tryGenerateLevel(lvl) {
+  const g = Array.from({length: ROWS}, () => Array(COLS).fill(T.EMPTY));
+  const mPlats = [], bxs = [], gms = [], btns = [], bars = [];
+
+  // Border walls
+  for (let c = 0; c < COLS; c++) { g[0][c] = T.WALL; g[ROWS-1][c] = T.WALL; }
+  for (let r = 0; r < ROWS; r++) { g[r][0] = T.WALL; g[r][COLS-1] = T.WALL; }
+
+  // Floor
+  for (let c = 1; c < COLS-1; c++) g[ROWS-2][c] = T.WALL;
+
+  // Generate platforms
+  const platformRows = [];
+  // Always have some platforms going up
+  const numPlatformLayers = Math.min(3 + Math.floor(lvl / 2), 6);
+
+  for (let i = 0; i < numPlatformLayers; i++) {
+    // Each layer is 2-3 tiles above previous
+    const row = ROWS - 3 - i * 3;
+    if (row < 2) break;
+    platformRows.push(row);
+
+    // Generate 1-3 platform segments on this row
+    const numSegs = rng(1, 3);
+    const used = new Set();
+    for (let s = 0; s < numSegs; s++) {
+      const len = rng(3, 7);
+      const startC = rng(1, COLS - 2 - len);
+      for (let c = startC; c < startC + len && c < COLS - 1; c++) {
+        if (!used.has(c)) {
+          g[row][c] = T.WALL;
+          used.add(c);
+        }
+      }
+    }
+  }
+
+  // Player spawns - bottom area
+  const fbSpawn = { x: 2 * TILE + 6, y: (ROWS - 3) * TILE + (TILE - PLAYER_H) };
+  const wgSpawn = { x: 4 * TILE + 6, y: (ROWS - 3) * TILE + (TILE - PLAYER_H) };
+
+  // Exit doors - upper area
+  const exitRow = platformRows.length > 1 ? platformRows[platformRows.length - 2] : platformRows[0] || 3;
+  // Find solid tiles on exitRow to place doors above
+  const solidOnExit = [];
+  for (let c = 1; c < COLS - 1; c++) {
+    if (g[exitRow][c] === T.WALL) solidOnExit.push(c);
+  }
+
+  // Need at least 2 solid positions for doors, place them on edges of platforms
+  if (solidOnExit.length < 2) {
+    // Add some platform at exit row
+    for (let c = COLS - 6; c < COLS - 1; c++) g[exitRow][c] = T.WALL;
+    for (let c = 1; c < 5; c++) g[exitRow][c] = T.WALL;
+    solidOnExit.length = 0;
+    for (let c = 1; c < COLS - 1; c++) {
+      if (g[exitRow][c] === T.WALL) solidOnExit.push(c);
+    }
+  }
+
+  const rdCol = solidOnExit[solidOnExit.length - 1];
+  const bdCol = solidOnExit[0];
+  g[exitRow - 1][rdCol] = T.RED_DOOR;
+  g[exitRow - 1][bdCol] = T.BLUE_DOOR;
+
+  // Add liquids (level 3+)
+  if (lvl >= 3) {
+    const numPools = rng(1, Math.min(lvl - 1, 5));
+    for (let i = 0; i < numPools; i++) {
+      // Find a row with wall below and empty space
+      const poolRow = ROWS - 2; // On the floor
+      const startC = rng(6, COLS - 6);
+      const len = rng(2, 3);
+      const liquidType = chance(0.5) ? T.LAVA : T.WATER;
+      // Only place if not blocking spawn area
+      for (let c = startC; c < startC + len && c < COLS - 1; c++) {
+        if (c > 5 && g[poolRow][c] === T.WALL) {
+          g[poolRow][c] = liquidType;
+        }
+      }
+    }
+    // Poison pools (level 4+)
+    if (lvl >= 4 && chance(0.5)) {
+      const startC = rng(8, COLS - 5);
+      const len = rng(1, 2);
+      for (let c = startC; c < startC + len && c < COLS - 1; c++) {
+        if (g[ROWS-2][c] === T.WALL) g[ROWS-2][c] = T.POISON;
+      }
+    }
+    // Liquids on upper platforms
+    if (lvl >= 5) {
+      for (const pr of platformRows) {
+        if (chance(0.3)) {
+          const solidCols = [];
+          for (let c = 1; c < COLS - 1; c++) {
+            if (g[pr][c] === T.WALL) solidCols.push(c);
+          }
+          if (solidCols.length > 3) {
+            const idx = rng(1, solidCols.length - 2);
+            const lt = chance(0.4) ? T.POISON : (chance(0.5) ? T.LAVA : T.WATER);
+            g[pr][solidCols[idx]] = lt;
+          }
+        }
+      }
+    }
+  }
+
+  // Add gems on platforms
+  const allSolidAbove = []; // positions where we can place gems (empty above solid)
+  for (let r = 2; r < ROWS - 1; r++) {
+    for (let c = 1; c < COLS - 1; c++) {
+      if (g[r][c] === T.WALL && g[r-1][c] === T.EMPTY) {
+        allSolidAbove.push({r: r-1, c});
+      }
+    }
+  }
+
+  // Shuffle and place gems
+  shuffle(allSolidAbove);
+  const numGems = Math.min(rng(2, 3 + lvl), Math.floor(allSolidAbove.length / 2));
+  let redCount = 0, blueCount = 0;
+  for (let i = 0; i < numGems * 2 && i < allSolidAbove.length; i++) {
+    const pos = allSolidAbove[i];
+    if (g[pos.r][pos.c] !== T.EMPTY) continue;
+    if (pos.r === exitRow - 1) continue; // Don't overlap doors
+    if (i % 2 === 0) {
+      gms.push({x: pos.c * TILE + TILE/2, y: pos.r * TILE + TILE/2, type: 'red', collected: false});
+      redCount++;
+    } else {
+      gms.push({x: pos.c * TILE + TILE/2, y: pos.r * TILE + TILE/2, type: 'blue', collected: false});
+      blueCount++;
+    }
+  }
+
+  // Ensure at least 1 gem of each type
+  if (redCount === 0 && allSolidAbove.length > 0) {
+    const pos = allSolidAbove[Math.min(numGems * 2, allSolidAbove.length - 1)];
+    if (pos) { gms.push({x: pos.c * TILE + TILE/2, y: pos.r * TILE + TILE/2, type: 'red', collected: false}); redCount++; }
+  }
+  if (blueCount === 0 && allSolidAbove.length > 1) {
+    const pos = allSolidAbove[Math.min(numGems * 2 + 1, allSolidAbove.length - 1)];
+    if (pos) { gms.push({x: pos.c * TILE + TILE/2, y: pos.r * TILE + TILE/2, type: 'blue', collected: false}); blueCount++; }
+  }
+
+  // Moving platforms (level 5+)
+  if (lvl >= 5) {
+    const numMP = rng(1, Math.min(lvl - 3, 3));
+    for (let i = 0; i < numMP; i++) {
+      const row = platformRows[rng(0, Math.min(platformRows.length - 1, 2))];
+      if (!row) continue;
+      const x1 = rng(2, 8) * TILE;
+      const x2 = x1 + rng(4, 8) * TILE;
+      mPlats.push({
+        x: x1, y: (row - 1) * TILE, w: TILE * 2, h: TILE / 3,
+        x1, x2, speed: 1 + Math.random(), dir: 1,
+        vertical: chance(0.3),
+        y1: (row - 1) * TILE, y2: (row - 3) * TILE,
+      });
+    }
+  }
+
+  // Buttons and barriers (level 5+)
+  if (lvl >= 5 && chance(0.6)) {
+    // Find a good spot for a button (on floor or platform)
+    const btnSpots = allSolidAbove.filter(p => g[p.r][p.c] === T.EMPTY && p.r > 3);
+    if (btnSpots.length > 0) {
+      const bspot = btnSpots[rng(0, btnSpots.length - 1)];
+      const color = chance(0.5) ? 'red' : 'blue';
+      btns.push({
+        x: bspot.c * TILE, y: (bspot.r + 1) * TILE - 10,
+        w: TILE, h: 10, color, active: false,
+      });
+      // Place barrier somewhere blocking a path
+      const barSpots = allSolidAbove.filter(p => p.r < bspot.r && g[p.r][p.c] === T.EMPTY);
+      if (barSpots.length > 0) {
+        const brspot = barSpots[rng(0, barSpots.length - 1)];
+        bars.push({
+          x: brspot.c * TILE, y: brspot.r * TILE,
+          w: TILE, h: TILE, color, open: false,
+        });
+      }
+    }
+  }
+
+  // Boxes (level 6+)
+  if (lvl >= 6 && chance(0.5)) {
+    const boxSpots = allSolidAbove.filter(p =>
+      g[p.r][p.c] === T.EMPTY && p.c > 2 && p.c < COLS - 3
+    );
+    if (boxSpots.length > 0) {
+      const bxspot = boxSpots[rng(0, boxSpots.length - 1)];
+      bxs.push({
+        x: bxspot.c * TILE + 2, y: bxspot.r * TILE + (TILE - BOX_SIZE),
+        w: BOX_SIZE, h: BOX_SIZE, vx: 0, vy: 0, onGround: false,
+      });
+    }
+  }
+
+  // Validate: BFS reachability
+  const fbTile = { c: Math.floor(fbSpawn.x / TILE), r: Math.floor(fbSpawn.y / TILE) };
+  const wgTile = { c: Math.floor(wgSpawn.x / TILE), r: Math.floor(wgSpawn.y / TILE) };
+  const rdTile = { c: rdCol, r: exitRow - 1 };
+  const bdTile = { c: bdCol, r: exitRow - 1 };
+
+  const fbReach = bfsReachable(g, fbTile, mPlats, bars);
+  const wgReach = bfsReachable(g, wgTile, mPlats, bars);
+
+  // Check if both can reach their doors
+  if (!fbReach.has(`${rdTile.c},${rdTile.r}`) && !fbReach.has(`${rdTile.c},${rdTile.r+1}`) && !fbReach.has(`${rdTile.c},${rdTile.r-1}`)) {
+    return null;
+  }
+  if (!wgReach.has(`${bdTile.c},${bdTile.r}`) && !wgReach.has(`${bdTile.c},${bdTile.r+1}`) && !wgReach.has(`${bdTile.c},${bdTile.r-1}`)) {
+    return null;
+  }
+
+  return { grid: g, fbSpawn, wgSpawn, movingPlatforms: mPlats, boxes: bxs, gems: gms, buttons: btns, barriers: bars, redCount, blueCount };
+}
+
+function bfsReachable(g, start, mPlats, bars) {
+  // Tile-based BFS with jump physics simulation
+  // A tile (c,r) is reachable if you can stand on a solid tile below and walk/jump there
+  const visited = new Set();
+  const queue = [start];
+  visited.add(`${start.c},${start.r}`);
+
+  const isSolid = (c, r) => {
+    if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return true;
+    const t = g[r][c];
+    return t === T.WALL;
+  };
+
+  const isPassable = (c, r) => {
+    if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+    const t = g[r][c];
+    // Barriers treated as passable for reachability (buttons can open them)
+    return t !== T.WALL;
+  };
+
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    const {c, r} = cur;
+
+    // Try moving left/right
+    for (const dc of [-1, 1]) {
+      const nc = c + dc;
+      if (nc < 0 || nc >= COLS) continue;
+      // Walk on same level
+      if (isPassable(nc, r)) {
+        const key = `${nc},${r}`;
+        if (!visited.has(key)) {
+          visited.add(key);
+          queue.push({c: nc, r});
+        }
+        // Fall down from here
+        for (let fr = r + 1; fr < ROWS; fr++) {
+          if (!isPassable(nc, fr)) break;
+          const fkey = `${nc},${fr}`;
+          if (!visited.has(fkey)) {
+            visited.add(fkey);
+            queue.push({c: nc, r: fr});
+          }
+        }
+      }
+    }
+
+    // Jump: can reach tiles up to 3 tiles above (144px / 40px ~ 3.6)
+    for (let dr = -1; dr >= -3; dr--) {
+      const nr = r + dr;
+      if (nr < 0) break;
+      if (!isPassable(c, nr)) break; // blocked
+      const key = `${c},${nr}`;
+      if (!visited.has(key)) {
+        visited.add(key);
+        queue.push({c, r: nr});
+      }
+      // Also jump diagonally
+      for (const dc of [-1, 1]) {
+        const nc = c + dc;
+        if (nc < 0 || nc >= COLS) continue;
+        if (isPassable(nc, nr)) {
+          const dkey = `${nc},${nr}`;
+          if (!visited.has(dkey)) {
+            visited.add(dkey);
+            queue.push({c: nc, r: nr});
+          }
+        }
+      }
+    }
+
+    // Also jump further horizontally (arc: up 3, across 2-3)
+    for (const dc of [-2, -3, 2, 3]) {
+      const nc = c + dc;
+      for (let dr = -3; dr <= 0; dr++) {
+        const nr = r + dr;
+        if (nc < 0 || nc >= COLS || nr < 0 || nr >= ROWS) continue;
+        if (isPassable(nc, nr)) {
+          const key = `${nc},${nr}`;
+          if (!visited.has(key)) {
+            visited.add(key);
+            queue.push({c: nc, r: nr});
+          }
+        }
+      }
+    }
+  }
+
+  return visited;
+}
+
+function shuffle(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = rng(0, i);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+}
+
+function generateFallbackLevel() {
+  const g = Array.from({length: ROWS}, () => Array(COLS).fill(T.EMPTY));
+  for (let c = 0; c < COLS; c++) { g[0][c] = T.WALL; g[ROWS-1][c] = T.WALL; }
+  for (let r = 0; r < ROWS; r++) { g[r][0] = T.WALL; g[r][COLS-1] = T.WALL; }
+  for (let c = 1; c < COLS-1; c++) g[ROWS-2][c] = T.WALL;
+
+  // Simple platforms
+  for (let c = 3; c < 8; c++) g[ROWS-5][c] = T.WALL;
+  for (let c = 10; c < 16; c++) g[ROWS-5][c] = T.WALL;
+  for (let c = 5; c < 12; c++) g[ROWS-8][c] = T.WALL;
+  for (let c = 13; c < 18; c++) g[ROWS-8][c] = T.WALL;
+  for (let c = 2; c < 7; c++) g[ROWS-11][c] = T.WALL;
+  for (let c = 12; c < 18; c++) g[ROWS-11][c] = T.WALL;
+
+  g[ROWS-12][COLS-3] = T.RED_DOOR;
+  g[ROWS-12][2] = T.BLUE_DOOR;
+
+  for (let c = COLS-5; c < COLS-1; c++) g[ROWS-11][c] = T.WALL;
+  for (let c = 1; c < 5; c++) g[ROWS-11][c] = T.WALL;
+
+  const gms = [
+    {x: 5*TILE+20, y: (ROWS-6)*TILE+20, type: 'red', collected: false},
+    {x: 12*TILE+20, y: (ROWS-6)*TILE+20, type: 'blue', collected: false},
+    {x: 8*TILE+20, y: (ROWS-9)*TILE+20, type: 'red', collected: false},
+    {x: 15*TILE+20, y: (ROWS-9)*TILE+20, type: 'blue', collected: false},
+  ];
+
+  return {
+    grid: g,
+    fbSpawn: { x: 2*TILE+6, y: (ROWS-3)*TILE+(TILE-PLAYER_H) },
+    wgSpawn: { x: 4*TILE+6, y: (ROWS-3)*TILE+(TILE-PLAYER_H) },
+    movingPlatforms: [], boxes: [], gems: gms, buttons: [], barriers: [],
+    redCount: 2, blueCount: 2,
+  };
+}
+
+// ============================================================
+// Level Init
+// ============================================================
+function initLevel(lvl) {
+  const data = generateLevel(lvl);
+  grid = data.grid;
+  movingPlatforms = data.movingPlatforms;
+  boxes = data.boxes;
+  gems = data.gems;
+  buttons = data.buttons;
+  barriers = data.barriers;
+  totalRedGems = data.redCount;
+  totalBlueGems = data.blueCount;
+  collectedRed = 0;
+  collectedBlue = 0;
+  levelComplete = false;
+  perfectWin = false;
+  deathTimer = 0;
+  winTimer = 0;
+  particles = [];
+
+  fireboy = createPlayer(data.fbSpawn.x, data.fbSpawn.y, 'fire');
+  watergirl = createPlayer(data.wgSpawn.x, data.wgSpawn.y, 'water');
+
+  // Store spawn for reset
+  fireboy.spawnX = data.fbSpawn.x;
+  fireboy.spawnY = data.fbSpawn.y;
+  watergirl.spawnX = data.wgSpawn.x;
+  watergirl.spawnY = data.wgSpawn.y;
+}
+
+function resetLevel() {
+  fireboy.x = fireboy.spawnX; fireboy.y = fireboy.spawnY;
+  fireboy.vx = 0; fireboy.vy = 0; fireboy.alive = true; fireboy.onGround = false; fireboy.atDoor = false;
+  watergirl.x = watergirl.spawnX; watergirl.y = watergirl.spawnY;
+  watergirl.vx = 0; watergirl.vy = 0; watergirl.alive = true; watergirl.onGround = false; watergirl.atDoor = false;
+  collectedRed = 0; collectedBlue = 0;
+  deathTimer = 0;
+  levelComplete = false;
+  particles = [];
+  for (const g of gems) g.collected = false;
+  for (const b of buttons) b.active = false;
+  for (const b of barriers) b.open = false;
+  // Reset boxes
+  for (const b of boxes) {
+    b.vx = 0; b.vy = 0;
+  }
+}
+
+// ============================================================
+// M3: Collision Detection
+// ============================================================
+function rectOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function getTile(px, py) {
+  const c = Math.floor(px / TILE);
+  const r = Math.floor(py / TILE);
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return T.WALL;
+  return grid[r][c];
+}
+
+function isSolidTile(c, r) {
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return true;
+  const t = grid[r][c];
+  if (t === T.WALL) return true;
+  // Check barriers
+  for (const b of barriers) {
+    if (!b.open) {
+      const bc = Math.floor(b.x / TILE);
+      const br = Math.floor(b.y / TILE);
+      if (bc === c && br === r) return true;
+    }
+  }
+  return false;
+}
+
+function isSolidAt(px, py) {
+  return isSolidTile(Math.floor(px / TILE), Math.floor(py / TILE));
+}
+
+// Check if entity collides with any solid tile
+function collidesWithWorld(entity) {
+  const l = Math.floor(entity.x / TILE);
+  const r = Math.floor((entity.x + entity.w - 1) / TILE);
+  const t = Math.floor(entity.y / TILE);
+  const b = Math.floor((entity.y + entity.h - 1) / TILE);
+
+  for (let row = t; row <= b; row++) {
+    for (let col = l; col <= r; col++) {
+      if (isSolidTile(col, row)) return true;
+    }
+  }
+  return false;
+}
+
+// Resolve collisions for entity moving by (dx, dy)
+function moveAndCollide(entity, dx, dy) {
+  // Move X
+  entity.x += dx;
+  // Check X collision
+  const lc = Math.floor(entity.x / TILE);
+  const rc = Math.floor((entity.x + entity.w - 1) / TILE);
+  const tr = Math.floor(entity.y / TILE);
+  const br = Math.floor((entity.y + entity.h - 1) / TILE);
+
+  for (let row = tr; row <= br; row++) {
+    for (let col = lc; col <= rc; col++) {
+      if (isSolidTile(col, row)) {
+        if (dx > 0) entity.x = col * TILE - entity.w;
+        else if (dx < 0) entity.x = (col + 1) * TILE;
+        entity.vx = 0;
+      }
+    }
+  }
+
+  // Check moving platform collision horizontally
+  for (const mp of movingPlatforms) {
+    if (rectOverlap(entity, mp)) {
+      if (dx > 0) entity.x = mp.x - entity.w;
+      else if (dx < 0) entity.x = mp.x + mp.w;
+      entity.vx = 0;
+    }
+  }
+
+  // Check box collision horizontally (for players)
+  if (entity.type === 'fire' || entity.type === 'water') {
+    for (const box of boxes) {
+      if (rectOverlap(entity, box)) {
+        if (dx > 0) {
+          // Push box right
+          const oldX = box.x;
+          box.x += dx;
+          // Check if box hits wall
+          const blc = Math.floor(box.x / TILE);
+          const brc = Math.floor((box.x + box.w - 1) / TILE);
+          const btr = Math.floor(box.y / TILE);
+          const bbr = Math.floor((box.y + box.h - 1) / TILE);
+          let boxBlocked = false;
+          for (let row = btr; row <= bbr; row++) {
+            for (let col = blc; col <= brc; col++) {
+              if (isSolidTile(col, row)) { boxBlocked = true; break; }
+            }
+            if (boxBlocked) break;
+          }
+          if (boxBlocked) {
+            box.x = oldX;
+            entity.x = box.x - entity.w;
+          } else {
+            entity.x = box.x - entity.w;
+          }
+        } else if (dx < 0) {
+          const oldX = box.x;
+          box.x += dx;
+          const blc = Math.floor(box.x / TILE);
+          const brc = Math.floor((box.x + box.w - 1) / TILE);
+          const btr = Math.floor(box.y / TILE);
+          const bbr = Math.floor((box.y + box.h - 1) / TILE);
+          let boxBlocked = false;
+          for (let row = btr; row <= bbr; row++) {
+            for (let col = blc; col <= brc; col++) {
+              if (isSolidTile(col, row)) { boxBlocked = true; break; }
+            }
+            if (boxBlocked) break;
+          }
+          if (boxBlocked) {
+            box.x = oldX;
+            entity.x = box.x + box.w;
+          } else {
+            entity.x = box.x + box.w;
+          }
+        }
+      }
+    }
+  }
+
+  // Move Y
+  entity.y += dy;
+  entity.onGround = false;
+
+  const lc2 = Math.floor(entity.x / TILE);
+  const rc2 = Math.floor((entity.x + entity.w - 1) / TILE);
+  const tr2 = Math.floor(entity.y / TILE);
+  const br2 = Math.floor((entity.y + entity.h - 1) / TILE);
+
+  for (let row = tr2; row <= br2; row++) {
+    for (let col = lc2; col <= rc2; col++) {
+      if (isSolidTile(col, row)) {
+        if (dy > 0) {
+          entity.y = row * TILE - entity.h;
+          entity.onGround = true;
+        } else if (dy < 0) {
+          entity.y = (row + 1) * TILE;
+        }
+        entity.vy = 0;
+      }
+    }
+  }
+
+  // Moving platform Y collision
+  for (const mp of movingPlatforms) {
+    if (rectOverlap(entity, {x: mp.x, y: mp.y, w: mp.w, h: mp.h})) {
+      if (dy >= 0 && entity.y + entity.h - dy <= mp.y + 8) {
+        entity.y = mp.y - entity.h;
+        entity.vy = 0;
+        entity.onGround = true;
+        entity.onPlatform = mp;
+      } else if (dy < 0) {
+        entity.y = mp.y + mp.h;
+        entity.vy = 0;
+      }
+    }
+  }
+
+  // Box Y collision (stand on box)
+  if (entity.type === 'fire' || entity.type === 'water') {
+    for (const box of boxes) {
+      if (rectOverlap(entity, box)) {
+        if (dy >= 0 && entity.y + entity.h - dy <= box.y + 4) {
+          entity.y = box.y - entity.h;
+          entity.vy = 0;
+          entity.onGround = true;
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// M2: Player Movement
+// ============================================================
+function updatePlayer(player) {
+  if (!player.alive) return;
+
+  let moveLeft, moveRight, jump;
+  if (player.type === 'fire') {
+    moveLeft = keys['KeyA'];
+    moveRight = keys['KeyD'];
+    jump = keys['KeyW'];
+  } else {
+    moveLeft = keys['ArrowLeft'];
+    moveRight = keys['ArrowRight'];
+    jump = keys['ArrowUp'];
+  }
+
+  // Horizontal movement
+  player.vx = 0;
+  if (moveLeft) { player.vx = -MOVE_SPEED; player.facing = -1; }
+  if (moveRight) { player.vx = MOVE_SPEED; player.facing = 1; }
+
+  // Jump
+  if (jump && player.onGround) {
+    player.vy = JUMP_SPEED;
+    player.onGround = false;
+  }
+
+  // Gravity
+  player.vy += GRAVITY;
+  if (player.vy > 15) player.vy = 15; // terminal velocity
+
+  // Platform carry
+  player.onPlatform = null;
+
+  // Move and collide
+  moveAndCollide(player, player.vx, player.vy);
+
+  // Walk animation
+  if (Math.abs(player.vx) > 0 && player.onGround) {
+    player.walkFrame += 0.2;
+  } else {
+    player.walkFrame = 0;
+  }
+}
+
+// ============================================================
+// Box Physics (M2/M3 for boxes)
+// ============================================================
+function updateBoxes() {
+  for (const box of boxes) {
+    box.vy += GRAVITY;
+    if (box.vy > 15) box.vy = 15;
+
+    // Move Y only (X is handled by player pushing)
+    const oldY = box.y;
+    box.y += box.vy;
+    box.onGround = false;
+
+    const lc = Math.floor(box.x / TILE);
+    const rc = Math.floor((box.x + box.w - 1) / TILE);
+    const tr = Math.floor(box.y / TILE);
+    const br = Math.floor((box.y + box.h - 1) / TILE);
+
+    for (let row = tr; row <= br; row++) {
+      for (let col = lc; col <= rc; col++) {
+        if (isSolidTile(col, row)) {
+          if (box.vy > 0) {
+            box.y = row * TILE - box.h;
+            box.onGround = true;
+          } else {
+            box.y = (row + 1) * TILE;
+          }
+          box.vy = 0;
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// Moving Platforms (M1/M5)
+// ============================================================
+function updateMovingPlatforms() {
+  for (const mp of movingPlatforms) {
+    const prevX = mp.x;
+    const prevY = mp.y;
+
+    if (mp.vertical) {
+      mp.y += mp.speed * mp.dir;
+      if (mp.y <= mp.y2 || mp.y >= mp.y1) mp.dir *= -1;
+    } else {
+      mp.x += mp.speed * mp.dir;
+      if (mp.x >= mp.x2 || mp.x <= mp.x1) mp.dir *= -1;
+    }
+
+    // Carry entities standing on platform
+    const dx = mp.x - prevX;
+    const dy = mp.y - prevY;
+
+    for (const p of [fireboy, watergirl]) {
+      if (p.onPlatform === mp) {
+        p.x += dx;
+        p.y += dy;
+      }
+    }
+  }
+}
+
+// ============================================================
+// M8/M6a: Element Interaction (liquid hazards)
+// ============================================================
+function checkHazards(player) {
+  if (!player.alive) return;
+
+  // Check tiles the player overlaps
+  const cx = Math.floor((player.x + player.w / 2) / TILE);
+  const footR = Math.floor((player.y + player.h - 2) / TILE);
+
+  // Check multiple points on the player
+  const checkPoints = [
+    { x: player.x + player.w / 2, y: player.y + player.h - 4 },
+    { x: player.x + 4, y: player.y + player.h - 4 },
+    { x: player.x + player.w - 4, y: player.y + player.h - 4 },
+  ];
+
+  for (const pt of checkPoints) {
+    const c = Math.floor(pt.x / TILE);
+    const r = Math.floor(pt.y / TILE);
+    if (c < 0 || c >= COLS || r < 0 || r >= ROWS) continue;
+    const tile = grid[r][c];
+
+    if (tile === T.POISON) {
+      killPlayer(player);
+      return;
+    }
+    if (tile === T.LAVA && player.type === 'water') {
+      killPlayer(player);
+      return;
+    }
+    if (tile === T.WATER && player.type === 'fire') {
+      killPlayer(player);
+      return;
+    }
+  }
+}
+
+function killPlayer(player) {
+  player.alive = false;
+  deathTimer = 90; // 1.5 seconds before reset
+  // Death particles
+  const cx = player.x + player.w / 2;
+  const cy = player.y + player.h / 2;
+  const color = player.type === 'fire' ? '#ff6600' : '#0088ff';
+  for (let i = 0; i < 20; i++) {
+    particles.push({
+      x: cx, y: cy,
+      vx: (Math.random() - 0.5) * 8,
+      vy: (Math.random() - 0.5) * 8 - 3,
+      life: 40 + Math.random() * 20,
+      color,
+      size: 3 + Math.random() * 4,
+    });
+  }
+}
+
+// ============================================================
+// M6b: Gem Collection
+// ============================================================
+function checkGems(player) {
+  if (!player.alive) return;
+  const px = player.x + player.w / 2;
+  const py = player.y + player.h / 2;
+
+  for (const gem of gems) {
+    if (gem.collected) continue;
+    const dx = px - gem.x;
+    const dy = py - gem.y;
+    if (Math.abs(dx) < 20 && Math.abs(dy) < 20) {
+      if (gem.type === 'red' && player.type === 'fire') {
+        gem.collected = true;
+        collectedRed++;
+        spawnCollectParticles(gem.x, gem.y, '#ff4444');
+      } else if (gem.type === 'blue' && player.type === 'water') {
+        gem.collected = true;
+        collectedBlue++;
+        spawnCollectParticles(gem.x, gem.y, '#4488ff');
+      }
+    }
+  }
+}
+
+function spawnCollectParticles(x, y, color) {
+  for (let i = 0; i < 10; i++) {
+    particles.push({
+      x, y,
+      vx: (Math.random() - 0.5) * 6,
+      vy: (Math.random() - 0.5) * 6 - 2,
+      life: 25 + Math.random() * 15,
+      color,
+      size: 2 + Math.random() * 3,
+    });
+  }
+}
+
+// ============================================================
+// Buttons & Barriers
+// ============================================================
+function updateButtons() {
+  for (const btn of buttons) {
+    btn.active = false;
+    // Check if any player or box is on the button
+    for (const entity of [fireboy, watergirl, ...boxes]) {
+      const eRect = { x: entity.x, y: entity.y, w: entity.w || entity.w, h: entity.h || entity.h };
+      if (rectOverlap(eRect, btn)) {
+        btn.active = true;
+      }
+    }
+  }
+
+  // Update barriers based on buttons
+  for (const bar of barriers) {
+    bar.open = false;
+    for (const btn of buttons) {
+      if (btn.color === bar.color && btn.active) {
+        bar.open = true;
+      }
+    }
+  }
+}
+
+// ============================================================
+// M6c: Exit Door Check
+// ============================================================
+function checkExitDoors() {
+  fireboy.atDoor = false;
+  watergirl.atDoor = false;
+
+  if (!fireboy.alive || !watergirl.alive) return;
+
+  // Check if fireboy is at red door
+  const fbCx = Math.floor((fireboy.x + fireboy.w / 2) / TILE);
+  const fbCy = Math.floor((fireboy.y + fireboy.h / 2) / TILE);
+  // Check surrounding tiles for door
+  for (let dr = -1; dr <= 1; dr++) {
+    for (let dc = -1; dc <= 1; dc++) {
+      const r = fbCy + dr;
+      const c = fbCx + dc;
+      if (r >= 0 && r < ROWS && c >= 0 && c < COLS) {
+        if (grid[r][c] === T.RED_DOOR) {
+          // Must be close enough
+          const doorX = c * TILE + TILE / 2;
+          const doorY = r * TILE + TILE / 2;
+          const px = fireboy.x + fireboy.w / 2;
+          const py = fireboy.y + fireboy.h / 2;
+          if (Math.abs(px - doorX) < TILE && Math.abs(py - doorY) < TILE) {
+            fireboy.atDoor = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Check watergirl at blue door
+  const wgCx = Math.floor((watergirl.x + watergirl.w / 2) / TILE);
+  const wgCy = Math.floor((watergirl.y + watergirl.h / 2) / TILE);
+  for (let dr = -1; dr <= 1; dr++) {
+    for (let dc = -1; dc <= 1; dc++) {
+      const r = wgCy + dr;
+      const c = wgCx + dc;
+      if (r >= 0 && r < ROWS && c >= 0 && c < COLS) {
+        if (grid[r][c] === T.BLUE_DOOR) {
+          const doorX = c * TILE + TILE / 2;
+          const doorY = r * TILE + TILE / 2;
+          const px = watergirl.x + watergirl.w / 2;
+          const py = watergirl.y + watergirl.h / 2;
+          if (Math.abs(px - doorX) < TILE && Math.abs(py - doorY) < TILE) {
+            watergirl.atDoor = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Win condition
+  if (fireboy.atDoor && watergirl.atDoor) {
+    levelComplete = true;
+    perfectWin = (collectedRed >= totalRedGems && collectedBlue >= totalBlueGems);
+    winTimer = 120;
+  }
+}
+
+// ============================================================
+// Particles
+// ============================================================
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.vy += 0.15;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+// ============================================================
+// M4: Rendering
+// ============================================================
+function render() {
+  // Background
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, W, H);
+
+  // Draw grid
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const x = c * TILE;
+      const y = r * TILE;
+      const tile = grid[r][c];
+
+      switch (tile) {
+        case T.WALL:
+          drawWall(x, y);
+          break;
+        case T.LAVA:
+          drawLiquid(x, y, '#ff4400', '#ff8800', '#ffaa00');
+          break;
+        case T.WATER:
+          drawLiquid(x, y, '#0044cc', '#0066ff', '#4499ff');
+          break;
+        case T.POISON:
+          drawLiquid(x, y, '#00aa00', '#00dd00', '#88ff44');
+          break;
+        case T.RED_DOOR:
+          drawDoor(x, y, '#ff3333', '#cc0000');
+          break;
+        case T.BLUE_DOOR:
+          drawDoor(x, y, '#3366ff', '#0033cc');
+          break;
+      }
+    }
+  }
+
+  // Draw barriers
+  for (const bar of barriers) {
+    if (!bar.open) {
+      const colors = { red: '#cc3333', blue: '#3333cc', green: '#33cc33' };
+      ctx.fillStyle = colors[bar.color] || '#888';
+      ctx.globalAlpha = 0.8;
+      ctx.fillRect(bar.x, bar.y, bar.w, bar.h);
+      // Hatch pattern
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1;
+      ctx.globalAlpha = 0.3;
+      for (let i = 0; i < bar.w; i += 8) {
+        ctx.beginPath();
+        ctx.moveTo(bar.x + i, bar.y);
+        ctx.lineTo(bar.x + i + bar.h, bar.y + bar.h);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // Draw buttons
+  for (const btn of buttons) {
+    const colors = { red: '#ff4444', blue: '#4444ff', green: '#44ff44' };
+    ctx.fillStyle = btn.active ? '#fff' : (colors[btn.color] || '#888');
+    ctx.fillRect(btn.x + 4, btn.y + (btn.active ? 4 : 0), btn.w - 8, btn.h - (btn.active ? 4 : 0));
+    ctx.fillStyle = '#555';
+    ctx.fillRect(btn.x + 2, btn.y + btn.h - 4, btn.w - 4, 4);
+  }
+
+  // Draw moving platforms
+  for (const mp of movingPlatforms) {
+    ctx.fillStyle = '#888';
+    ctx.fillRect(mp.x, mp.y, mp.w, mp.h);
+    ctx.fillStyle = '#aaa';
+    ctx.fillRect(mp.x + 2, mp.y + 2, mp.w - 4, mp.h - 4);
+    // Grip lines
+    ctx.strokeStyle = '#666';
+    ctx.lineWidth = 1;
+    for (let i = 6; i < mp.w - 4; i += 8) {
+      ctx.beginPath();
+      ctx.moveTo(mp.x + i, mp.y + 3);
+      ctx.lineTo(mp.x + i, mp.y + mp.h - 3);
+      ctx.stroke();
+    }
+  }
+
+  // Draw boxes
+  for (const box of boxes) {
+    ctx.fillStyle = '#8B5E3C';
+    ctx.fillRect(box.x, box.y, box.w, box.h);
+    ctx.fillStyle = '#A0724B';
+    ctx.fillRect(box.x + 3, box.y + 3, box.w - 6, box.h - 6);
+    // Cross pattern
+    ctx.strokeStyle = '#6B4226';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(box.x + 5, box.y + 5);
+    ctx.lineTo(box.x + box.w - 5, box.y + box.h - 5);
+    ctx.moveTo(box.x + box.w - 5, box.y + 5);
+    ctx.lineTo(box.x + 5, box.y + box.h - 5);
+    ctx.stroke();
+  }
+
+  // Draw gems
+  for (const gem of gems) {
+    if (gem.collected) continue;
+    drawGem(gem.x, gem.y, gem.type === 'red' ? '#ff4444' : '#4488ff');
+  }
+
+  // Draw players
+  if (fireboy.alive) drawPlayer(fireboy);
+  if (watergirl.alive) drawPlayer(watergirl);
+
+  // Draw particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.min(1, p.life / 15);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size * (p.life / 40), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD
+  drawHUD();
+
+  // Door glow when player is near
+  if (fireboy.atDoor) drawDoorGlow(fireboy, '#ff3333');
+  if (watergirl.atDoor) drawDoorGlow(watergirl, '#3366ff');
+}
+
+function drawWall(x, y) {
+  ctx.fillStyle = '#4a4a5e';
+  ctx.fillRect(x, y, TILE, TILE);
+  ctx.fillStyle = '#3a3a4e';
+  ctx.fillRect(x + 1, y + 1, TILE - 2, TILE - 2);
+  // Brick lines
+  ctx.strokeStyle = '#2a2a3e';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 1, y + 1, TILE - 2, TILE - 2);
+}
+
+function drawLiquid(x, y, c1, c2, c3) {
+  const t = frameCount * 0.05;
+  ctx.fillStyle = c1;
+  ctx.fillRect(x, y, TILE, TILE);
+
+  // Animated waves
+  ctx.fillStyle = c2;
+  for (let i = 0; i < TILE; i += 4) {
+    const waveH = 3 + Math.sin(t + i * 0.3 + x * 0.1) * 3;
+    ctx.fillRect(x + i, y + 2 + waveH, 4, TILE - 4 - waveH);
+  }
+
+  // Surface highlights
+  ctx.fillStyle = c3;
+  ctx.globalAlpha = 0.5;
+  for (let i = 0; i < TILE; i += 6) {
+    const surfH = 2 + Math.sin(t * 1.5 + i * 0.5 + x * 0.15) * 2;
+    ctx.fillRect(x + i, y + surfH, 3, 2);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawDoor(x, y, c1, c2) {
+  // Door frame
+  ctx.fillStyle = c2;
+  ctx.fillRect(x + 4, y, TILE - 8, TILE);
+
+  // Door body
+  ctx.fillStyle = c1;
+  ctx.fillRect(x + 6, y + 2, TILE - 12, TILE - 2);
+
+  // Arch
+  ctx.beginPath();
+  ctx.arc(x + TILE / 2, y + 10, (TILE - 12) / 2, Math.PI, 0);
+  ctx.fillStyle = c2;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x + TILE / 2, y + 10, (TILE - 16) / 2, Math.PI, 0);
+  ctx.fillStyle = c1;
+  ctx.fill();
+
+  // Glow effect
+  ctx.globalAlpha = 0.15 + Math.sin(frameCount * 0.05) * 0.1;
+  ctx.fillStyle = c1;
+  ctx.beginPath();
+  ctx.arc(x + TILE / 2, y + TILE / 2, TILE * 0.7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawDoorGlow(player, color) {
+  ctx.globalAlpha = 0.3 + Math.sin(frameCount * 0.1) * 0.15;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(player.x + player.w / 2, player.y + player.h / 2, 30, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawGem(x, y, color) {
+  const bob = Math.sin(frameCount * 0.08 + x) * 3;
+  const gx = x;
+  const gy = y + bob;
+  const s = GEM_SIZE / 2;
+
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(gx, gy - s);
+  ctx.lineTo(gx + s, gy);
+  ctx.lineTo(gx, gy + s * 0.7);
+  ctx.lineTo(gx - s, gy);
+  ctx.closePath();
+  ctx.fill();
+
+  // Shine
+  ctx.fillStyle = '#fff';
+  ctx.globalAlpha = 0.4 + Math.sin(frameCount * 0.1 + x * 0.2) * 0.2;
+  ctx.beginPath();
+  ctx.moveTo(gx - 1, gy - s + 3);
+  ctx.lineTo(gx + 3, gy - 1);
+  ctx.lineTo(gx - 1, gy + 1);
+  ctx.lineTo(gx - 4, gy - 1);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+}
+
+function drawPlayer(player) {
+  const x = player.x;
+  const y = player.y;
+  const w = player.w;
+  const h = player.h;
+  const isFire = player.type === 'fire';
+
+  // Body
+  const bodyColor = isFire ? '#e64a19' : '#1976d2';
+  const bodyLight = isFire ? '#ff7043' : '#42a5f5';
+  const bodyDark = isFire ? '#bf360c' : '#0d47a1';
+
+  // Shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(x + 2, y + h - 2, w - 4, 4);
+
+  // Legs (animated)
+  const legOffset = player.onGround ? Math.sin(player.walkFrame * 3) * 4 : 3;
+  ctx.fillStyle = bodyDark;
+  ctx.fillRect(x + 5, y + h - 12, 7, 12);
+  ctx.fillRect(x + w - 12, y + h - 12, 7, 12);
+
+  // Body
+  ctx.fillStyle = bodyColor;
+  ctx.fillRect(x + 2, y + 10, w - 4, h - 20);
+
+  // Lighter center
+  ctx.fillStyle = bodyLight;
+  ctx.fillRect(x + 6, y + 14, w - 12, h - 28);
+
+  // Head
+  ctx.fillStyle = bodyColor;
+  ctx.fillRect(x + 4, y, w - 8, 14);
+
+  // Eyes
+  const eyeDir = player.facing > 0 ? 2 : -2;
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(x + 8 + eyeDir, y + 4, 5, 6);
+  ctx.fillRect(x + w - 13 + eyeDir, y + 4, 5, 6);
+  ctx.fillStyle = isFire ? '#111' : '#111';
+  ctx.fillRect(x + 10 + eyeDir, y + 6, 2, 3);
+  ctx.fillRect(x + w - 11 + eyeDir, y + 6, 2, 3);
+
+  // Element effect (hair/head decoration)
+  if (isFire) {
+    // Fire crown
+    const ft = frameCount * 0.15;
+    for (let i = 0; i < 5; i++) {
+      const fx = x + 6 + i * 4;
+      const fh = 4 + Math.sin(ft + i * 1.5) * 3;
+      ctx.fillStyle = i % 2 === 0 ? '#ff9800' : '#ffeb3b';
+      ctx.fillRect(fx, y - fh, 3, fh);
+    }
+  } else {
+    // Water drop
+    const wt = frameCount * 0.1;
+    ctx.fillStyle = '#4fc3f7';
+    for (let i = 0; i < 3; i++) {
+      const wx = x + 8 + i * 5;
+      const wy = y - 3 - Math.sin(wt + i) * 2;
+      ctx.beginPath();
+      ctx.arc(wx, wy, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // At-door indicator
+  if (player.atDoor) {
+    ctx.fillStyle = isFire ? '#ff0' : '#0ff';
+    ctx.globalAlpha = 0.5 + Math.sin(frameCount * 0.15) * 0.3;
+    ctx.font = '14px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('\u2713', x + w / 2, y - 8);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawHUD() {
+  // Level number
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px "Segoe UI", Arial';
+  ctx.textAlign = 'left';
+  ctx.fillText(`Level ${level}`, 10, 20);
+
+  // Gem counters
+  // Red gems
+  ctx.fillStyle = '#ff4444';
+  ctx.font = '16px "Segoe UI", Arial';
+  const redText = `\u2666 ${collectedRed}/${totalRedGems}`;
+  ctx.fillText(redText, W - 200, 20);
+
+  // Blue gems
+  ctx.fillStyle = '#4488ff';
+  const blueText = `\u2666 ${collectedBlue}/${totalBlueGems}`;
+  ctx.fillText(blueText, W - 100, 20);
+
+  // Door status
+  if (fireboy.atDoor || watergirl.atDoor) {
+    ctx.textAlign = 'center';
+    ctx.font = '14px "Segoe UI", Arial';
+    ctx.fillStyle = '#aaa';
+    let status = '';
+    if (fireboy.atDoor && !watergirl.atDoor) status = 'Fireboy at door - waiting for Watergirl...';
+    else if (!fireboy.atDoor && watergirl.atDoor) status = 'Watergirl at door - waiting for Fireboy...';
+    ctx.fillText(status, W / 2, H - 10);
+    ctx.textAlign = 'left';
+  }
+
+  // Death message
+  if (deathTimer > 0 && !fireboy.alive) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 24px "Segoe UI", Arial';
+    ctx.fillStyle = '#ff4444';
+    ctx.fillText(fireboy.alive ? '' : 'Fireboy died!', W / 2, H / 2);
+    ctx.font = '16px "Segoe UI", Arial';
+    ctx.fillStyle = '#aaa';
+    ctx.fillText('Restarting...', W / 2, H / 2 + 30);
+    ctx.textAlign = 'left';
+  }
+  if (deathTimer > 0 && !watergirl.alive) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 24px "Segoe UI", Arial';
+    ctx.fillStyle = '#4488ff';
+    ctx.fillText('Watergirl died!', W / 2, H / 2);
+    ctx.font = '16px "Segoe UI", Arial';
+    ctx.fillStyle = '#aaa';
+    ctx.fillText('Restarting...', W / 2, H / 2 + 30);
+    ctx.textAlign = 'left';
+  }
+
+  // Win message
+  if (levelComplete && winTimer > 0) {
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 32px "Segoe UI", Arial';
+    ctx.fillStyle = '#ffd700';
+    ctx.fillText(perfectWin ? 'PERFECT!' : 'Level Complete!', W / 2, H / 2 - 20);
+    if (perfectWin) {
+      ctx.font = '18px "Segoe UI", Arial';
+      ctx.fillStyle = '#ffee88';
+      ctx.fillText('All gems collected!', W / 2, H / 2 + 15);
+    }
+    ctx.font = '16px "Segoe UI", Arial';
+    ctx.fillStyle = '#aaa';
+    ctx.fillText('Next level loading...', W / 2, H / 2 + 45);
+    ctx.textAlign = 'left';
+  }
+}
+
+// ============================================================
+// Title Screen
+// ============================================================
+function drawTitle() {
+  ctx.fillStyle = '#1a1a2e';
+  ctx.fillRect(0, 0, W, H);
+
+  // Animated background tiles
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if ((r + c) % 7 === 0) {
+        ctx.fillStyle = `rgba(255,100,0,${0.05 + Math.sin(frameCount * 0.02 + r + c) * 0.03})`;
+        ctx.fillRect(c * TILE, r * TILE, TILE, TILE);
+      }
+      if ((r + c) % 9 === 0) {
+        ctx.fillStyle = `rgba(0,100,255,${0.05 + Math.sin(frameCount * 0.02 + r * 2 + c) * 0.03})`;
+        ctx.fillRect(c * TILE, r * TILE, TILE, TILE);
+      }
+    }
+  }
+
+  ctx.textAlign = 'center';
+
+  // Title
+  ctx.font = 'bold 48px "Segoe UI", Arial';
+  ctx.fillStyle = '#ff6600';
+  ctx.fillText('FIRE', W / 2 - 80, 180);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('BOY', W / 2 + 35, 180);
+
+  ctx.fillStyle = '#0088ff';
+  ctx.fillText('WATER', W / 2 - 60, 240);
+  ctx.fillStyle = '#fff';
+  ctx.fillText('GIRL', W / 2 + 70, 240);
+
+  // Subtitle
+  ctx.font = '20px "Segoe UI", Arial';
+  ctx.fillStyle = '#888';
+  ctx.fillText('Forest Temple', W / 2, 280);
+
+  // Controls
+  ctx.font = '16px "Segoe UI", Arial';
+  ctx.fillStyle = '#e64a19';
+  ctx.fillText('Fireboy: W A S D', W / 2 - 120, 360);
+  ctx.fillStyle = '#1976d2';
+  ctx.fillText('Watergirl: Arrow Keys', W / 2 + 120, 360);
+
+  ctx.fillStyle = '#aaa';
+  ctx.fillText('Collect gems and reach your exit doors!', W / 2, 410);
+  ctx.fillText('Both players must be at their doors to win.', W / 2, 435);
+
+  // Start prompt
+  ctx.font = 'bold 22px "Segoe UI", Arial';
+  ctx.fillStyle = `rgba(255,255,255,${0.5 + Math.sin(frameCount * 0.06) * 0.4})`;
+  ctx.fillText('Press SPACE or ENTER to Start', W / 2, 520);
+
+  ctx.textAlign = 'left';
+}
+
+// ============================================================
+// Game Loop
+// ============================================================
+function update() {
+  frameCount++;
+
+  if (gameState === 'title') {
+    if (keys['Space'] || keys['Enter']) {
+      gameState = 'playing';
+      initLevel(level);
+    }
+    drawTitle();
+    requestAnimationFrame(update);
+    return;
+  }
+
+  if (gameState === 'playing') {
+    if (!levelComplete) {
+      // Death timer
+      if (deathTimer > 0) {
+        deathTimer--;
+        if (deathTimer <= 0) {
+          resetLevel();
+        }
+      } else {
+        // Step 1: Input (already captured by event listeners)
+        // Step 2: Player movement
+        updatePlayer(fireboy);
+        updatePlayer(watergirl);
+        // Step 3: Box physics
+        updateBoxes();
+        // Step 4: Moving platforms
+        updateMovingPlatforms();
+        // Step 5-6: Hazards
+        checkHazards(fireboy);
+        checkHazards(watergirl);
+        // Step 7: Gems
+        checkGems(fireboy);
+        checkGems(watergirl);
+        // Step 8: Buttons
+        updateButtons();
+        // Step 9: Exit doors
+        checkExitDoors();
+      }
+    } else {
+      // Level complete
+      winTimer--;
+      if (winTimer <= 0) {
+        level++;
+        initLevel(level);
+      }
+    }
+  }
+
+  updateParticles();
+
+  // Step 11: Render
+  render();
+
+  requestAnimationFrame(update);
+}
+
+// Start
+requestAnimationFrame(update);
+
+</script>
+</body>
+</html>
