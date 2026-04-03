@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(node -c game.js)",
+      "Bash(node -c /Users/kangxin/Documents/konceptos_cc/game.js)"
+    ]
+  }
+}
