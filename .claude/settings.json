@@ -2,7 +2,17 @@
   "permissions": {
     "allow": [
       "Bash(node -c game.js)",
-      "Bash(node -c /Users/kangxin/Documents/konceptos_cc/game.js)"
+      "Bash(node -c /Users/kangxin/Documents/konceptos_cc/game.js)",
+      "Bash(node -e ':*)",
+      "Bash(node -e \"const fs=require\\('fs'\\); const h=fs.readFileSync\\('/Users/kangxin/Documents/konceptos_cc/game.html','utf8'\\); console.log\\('Size:', \\(h.length/1024\\).toFixed\\(1\\)+'KB'\\); console.log\\('Has canvas:', h.includes\\('canvas'\\)\\); console.log\\('Has requestAnimationFrame:', h.includes\\('requestAnimationFrame'\\)\\); console.log\\('Has WASD:', h.includes\\('KeyW'\\) || h.includes\\('keyW'\\)\\); console.log\\('Has ArrowKeys:', h.includes\\('ArrowUp'\\)\\); console.log\\('Has BFS:', h.includes\\('bfs'\\) || h.includes\\('BFS'\\) || h.includes\\('reachab'\\)\\);\")",
+      "Bash(git add:*)",
+      "Bash(git commit -m ':*)",
+      "Bash(open /Users/kangxin/Documents/konceptos_cc/output/main.html)",
+      "Bash(unzip -l v2_output.zip)",
+      "Bash(unzip -l v4_backup.zip)",
+      "Read(//private/tmp/**)",
+      "Bash(unzip -q /Users/kangxin/Documents/konceptos_cc/v4_backup.zip)",
+      "Bash(ls -lh /Users/kangxin/Documents/konceptos_cc/*.md)"
     ]
   }
 }
